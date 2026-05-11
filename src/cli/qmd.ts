@@ -78,6 +78,11 @@ import {
   type ReindexResult,
   type ChunkStrategy,
 } from "../store.js";
+import {
+  indexWikilinkEdges,
+  EDGE_KINDS,
+  type EdgeKind,
+} from "../wikilinks.js";
 import { disposeDefaultLlamaCpp, getDefaultLlamaCpp, setDefaultLlamaCpp, LlamaCpp, withLLMSession, pullModels, DEFAULT_EMBED_MODEL_URI, DEFAULT_GENERATE_MODEL_URI, DEFAULT_RERANK_MODEL_URI, DEFAULT_MODEL_CACHE_DIR } from "../llm.js";
 import {
   formatSearchResults,
@@ -1591,6 +1596,12 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
     // Check if document exists (also migrates legacy lowercase paths)
     const existing = findOrMigrateLegacyDocument(db, collectionName, path);
 
+    // LLC-402: refresh wikilink edges every pass. For unchanged docs
+    // the work is a no-op-equivalent (DELETE + INSERT of identical
+    // edges), which catches any old database that predates the
+    // wikilink_edges table without needing a separate migration command.
+    const ownSlug = path.split("/").pop()?.replace(/\.md$/i, "") ?? "";
+
     if (existing) {
       if (existing.hash === hash) {
         // Hash unchanged, but check if title needs updating
@@ -1600,12 +1611,14 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
         } else {
           unchanged++;
         }
+        indexWikilinkEdges(db, existing.id, content, ownSlug);
       } else {
         // Content changed - insert new content hash and update document
         insertContent(db, hash, content, now);
         const stat = statSync(filepath);
         updateDocument(db, existing.id, title, hash,
           stat ? new Date(stat.mtime).toISOString() : now);
+        indexWikilinkEdges(db, existing.id, content, ownSlug);
         updated++;
       }
     } else {
@@ -1616,6 +1629,8 @@ async function indexFiles(pwd?: string, globPattern: string = DEFAULT_GLOB, coll
       insertDocument(db, collectionName, path, title, hash,
         stat ? new Date(stat.birthtime).toISOString() : now,
         stat ? new Date(stat.mtime).toISOString() : now);
+      const inserted = findActiveDocument(db, collectionName, path);
+      if (inserted) indexWikilinkEdges(db, inserted.id, content, ownSlug);
     }
 
     processed++;
@@ -1815,6 +1830,11 @@ type OutputOptions = {
   intent?: string;       // Domain intent for disambiguation
   skipRerank?: boolean;  // Skip LLM reranking, use RRF scores only
   chunkStrategy?: ChunkStrategy;  // "auto" (default) or "regex"
+  // LLC-402: wikilink graph-walk channel
+  graphWalkHops?: 0 | 1 | 2;
+  graphWalkEdges?: EdgeKind[];
+  graphWalkSeed?: number;
+  graphWalkLimitPerSeed?: number;
 };
 
 // Highlight query terms in text (skip short words < 3 chars)
@@ -2382,6 +2402,10 @@ async function querySearch(query: string, opts: OutputOptions, _embedModel: stri
         explain: !!opts.explain,
         intent,
         chunkStrategy: opts.chunkStrategy,
+        graphWalkHops: opts.graphWalkHops,
+        graphWalkEdges: opts.graphWalkEdges,
+        graphWalkSeed: opts.graphWalkSeed,
+        graphWalkLimitPerSeed: opts.graphWalkLimitPerSeed,
         hooks: {
           onEmbedStart: (count) => {
             process.stderr.write(`${c.dim}Embedding ${count} ${count === 1 ? 'query' : 'queries'}...${c.reset}`);
@@ -2410,6 +2434,10 @@ async function querySearch(query: string, opts: OutputOptions, _embedModel: stri
         explain: !!opts.explain,
         intent,
         chunkStrategy: opts.chunkStrategy,
+        graphWalkHops: opts.graphWalkHops,
+        graphWalkEdges: opts.graphWalkEdges,
+        graphWalkSeed: opts.graphWalkSeed,
+        graphWalkLimitPerSeed: opts.graphWalkLimitPerSeed,
         hooks: {
           onStrongSignal: (score) => {
             process.stderr.write(`${c.dim}Strong BM25 signal (${score.toFixed(2)}) — skipping expansion${c.reset}\n`);
@@ -2524,6 +2552,12 @@ function parseCLI() {
       "candidate-limit": { type: "string", short: "C" },
       "no-rerank": { type: "boolean", default: false },
       intent: { type: "string" },
+      // LLC-402: wikilink graph-walk channel
+      "graph-walk-hops": { type: "string" },           // 0|1|2; default 1
+      "graph-walk-edges": { type: "string" },          // comma-separated EdgeKind list
+      "graph-walk-seed": { type: "string" },           // how many fused seeds to expand from
+      "graph-walk-limit-per-seed": { type: "string" }, // cap per seed
+      "no-graph": { type: "boolean", default: false }, // shorthand for --graph-walk-hops 0
       // Chunking options
       "chunk-strategy": { type: "string" },  // "regex" (default) or "auto" (AST for code files)
       // MCP HTTP transport options
@@ -2555,6 +2589,30 @@ function parseCLI() {
   const defaultLimit = (format === "files" || format === "json") ? 20 : 5;
   const isAll = !!values.all;
 
+  // LLC-402: graph-walk option parsing.
+  // --no-graph is shorthand for --graph-walk-hops 0.
+  let graphWalkHops: 0 | 1 | 2 | undefined;
+  if (values["no-graph"]) {
+    graphWalkHops = 0;
+  } else if (values["graph-walk-hops"] !== undefined) {
+    const parsed = parseInt(String(values["graph-walk-hops"]), 10);
+    if (parsed === 0 || parsed === 1 || parsed === 2) graphWalkHops = parsed;
+  }
+  let graphWalkEdges: EdgeKind[] | undefined;
+  if (values["graph-walk-edges"] !== undefined) {
+    const raw = String(values["graph-walk-edges"]);
+    const parts = raw.split(",").map(s => s.trim()).filter(Boolean);
+    const valid: EdgeKind[] = [];
+    for (const part of parts) {
+      if ((EDGE_KINDS as readonly string[]).includes(part)) {
+        valid.push(part as EdgeKind);
+      } else {
+        console.warn(`Ignoring unknown graph-walk-edges value: ${part}`);
+      }
+    }
+    if (valid.length > 0) graphWalkEdges = valid;
+  }
+
   const opts: OutputOptions = {
     format,
     full: !!values.full,
@@ -2568,6 +2626,10 @@ function parseCLI() {
     explain: !!values.explain,
     intent: values.intent as string | undefined,
     chunkStrategy: parseChunkStrategy(values["chunk-strategy"]),
+    graphWalkHops,
+    graphWalkEdges,
+    graphWalkSeed: values["graph-walk-seed"] ? parseInt(String(values["graph-walk-seed"]), 10) : undefined,
+    graphWalkLimitPerSeed: values["graph-walk-limit-per-seed"] ? parseInt(String(values["graph-walk-limit-per-seed"]), 10) : undefined,
   };
 
   return {
@@ -2787,6 +2849,12 @@ function showHelp(): void {
   console.log("  --full                     - Output full document instead of snippet");
   console.log("  -C, --candidate-limit <n>  - Max candidates to rerank (default 40, lower = faster)");
   console.log("  --no-rerank                - Skip LLM reranking (use RRF scores only, much faster on CPU)");
+  console.log("  --graph-walk-hops <0|1|2>  - Wikilink graph-walk channel hops (default 1, 0 disables)");
+  console.log("  --graph-walk-edges <list>  - Comma-separated edge kinds (default: body,reinforces,extends,related)");
+  console.log("  --graph-walk-seed <n>      - Number of fused seeds to expand from (default 20)");
+  console.log("  --graph-walk-limit-per-seed <n>");
+  console.log("                             - Cap neighbors per seed (default 5)");
+  console.log("  --no-graph                 - Shorthand for --graph-walk-hops 0");
   console.log("  --line-numbers             - Include line numbers in output");
   console.log("  --explain                  - Include retrieval score traces (query --json/CLI)");
   console.log("  --files | --json | --csv | --md | --xml  - Output format");
