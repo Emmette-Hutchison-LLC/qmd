@@ -13,6 +13,11 @@
 
 import { openDatabase, loadSqliteVec } from "./db.js";
 import type { Database } from "./db.js";
+import {
+  createWikilinkEdgesSchema,
+  expandViaGraphWalk,
+  DEFAULT_GRAPH_WALK_EDGES,
+} from "./wikilinks.js";
 import picomatch from "picomatch";
 import { createHash } from "crypto";
 import { readFileSync, realpathSync, statSync, mkdirSync } from "node:fs";
@@ -949,6 +954,10 @@ function initializeDatabase(db: Database): void {
   `);
 
   rebuildFTSForCjkNormalization(db);
+
+  // LLC-402: wikilink_edges table for the graph-walk retrieval channel.
+  // Idempotent; the query path degrades gracefully when missing.
+  createWikilinkEdgesSchema(db);
 }
 
 // =============================================================================
@@ -1876,8 +1885,8 @@ export type RankedResult = {
 
 export type RRFContributionTrace = {
   listIndex: number;
-  source: "fts" | "vec";
-  queryType: "original" | "lex" | "vec" | "hyde";
+  source: "fts" | "vec" | "graph-walk";
+  queryType: "original" | "lex" | "vec" | "hyde" | "graph-walk";
   query: string;
   rank: number;            // 1-indexed rank within list
   weight: number;
@@ -4139,6 +4148,15 @@ export interface HybridQueryOptions {
   skipRerank?: boolean;     // skip LLM reranking, use only RRF scores
   chunkStrategy?: ChunkStrategy;
   hooks?: SearchHooks;
+  // LLC-402: wikilink graph-walk channel. After RRF fusion of BM25 and
+  // vector lists, expand the top-K seeds via 1-2 hop wikilink traversal
+  // and re-fuse. Surfaces graph neighbors (e.g. notes a seed `reinforces`
+  // or `extends`) that don't match the query text directly but are
+  // semantically adjacent.
+  graphWalkHops?: 0 | 1 | 2; // default 1; 0 disables the channel
+  graphWalkEdges?: import("./wikilinks.js").EdgeKind[];
+  graphWalkSeed?: number;    // how many fused results to expand from (default 20)
+  graphWalkLimitPerSeed?: number; // cap per seed to prevent explosion (default 5)
 }
 
 export interface HybridQueryResult {
@@ -4155,8 +4173,8 @@ export interface HybridQueryResult {
 }
 
 export type RankedListMeta = {
-  source: "fts" | "vec";
-  queryType: "original" | "lex" | "vec" | "hyde";
+  source: "fts" | "vec" | "graph-walk";
+  queryType: "original" | "lex" | "vec" | "hyde" | "graph-walk";
   query: string;
 };
 
@@ -4172,7 +4190,13 @@ export type RankedListMeta = {
  * original vector boost.
  */
 export function getHybridRrfWeights(rankedListMeta: RankedListMeta[]): number[] {
-  return rankedListMeta.map(meta => meta.queryType === "original" ? 2.0 : 1.0);
+  return rankedListMeta.map(meta => {
+    if (meta.queryType === "original") return 2.0;
+    // LLC-402: graph-walk neighbors are derived evidence — weight 1.0,
+    // same as lex / vec / hyde expansions. The rank position itself
+    // carries the relevance signal via RRF.
+    return 1.0;
+  });
 }
 
 /**
@@ -4309,8 +4333,39 @@ export async function hybridQuery(
 
   // Step 4: RRF fusion — original-query FTS and vector lists get 2x weight;
   // expansion-derived lists stay at 1x independent of insertion order.
-  const weights = getHybridRrfWeights(rankedListMeta);
-  const fused = reciprocalRankFusion(rankedLists, weights);
+  let weights = getHybridRrfWeights(rankedListMeta);
+  let fused = reciprocalRankFusion(rankedLists, weights);
+
+  // Step 4.5 (LLC-402): wikilink graph-walk channel.
+  // Expand top-K fused seeds via 1- or 2-hop wikilink traversal, producing
+  // another ranked list. Push into rankedLists and re-fuse so the graph
+  // channel participates uniformly in RRF + downstream reranking. Degrades
+  // to no-op if the wikilink_edges table is absent (old database).
+  const graphWalkHops = options?.graphWalkHops ?? 1;
+  if (graphWalkHops > 0 && fused.length > 0) {
+    const seedLimit = options?.graphWalkSeed ?? 20;
+    const seeds = fused.slice(0, seedLimit);
+    const graphResults = expandViaGraphWalk(
+      store.db,
+      seeds,
+      options?.graphWalkEdges ?? DEFAULT_GRAPH_WALK_EDGES,
+      graphWalkHops as 1 | 2,
+      options?.graphWalkLimitPerSeed ?? 5,
+      collection,
+    );
+    if (graphResults.length > 0) {
+      for (const r of graphResults) docidMap.set(r.file, r.file);
+      rankedLists.push(graphResults);
+      rankedListMeta.push({
+        source: "graph-walk",
+        queryType: "graph-walk",
+        query,
+      });
+      weights = getHybridRrfWeights(rankedListMeta);
+      fused = reciprocalRankFusion(rankedLists, weights);
+    }
+  }
+
   const rrfTraceByFile = explain ? buildRrfTrace(rankedLists, weights, rankedListMeta) : null;
   const candidates = fused.slice(0, candidateLimit);
 
@@ -4567,6 +4622,11 @@ export interface StructuredSearchOptions {
   skipRerank?: boolean;
   chunkStrategy?: ChunkStrategy;
   hooks?: SearchHooks;
+  // LLC-402: wikilink graph-walk channel (same shape as HybridQueryOptions).
+  graphWalkHops?: 0 | 1 | 2;
+  graphWalkEdges?: import("./wikilinks.js").EdgeKind[];
+  graphWalkSeed?: number;
+  graphWalkLimitPerSeed?: number;
 }
 
 /**
@@ -4698,8 +4758,38 @@ export async function structuredSearch(
   if (rankedLists.length === 0) return [];
 
   // Step 3: RRF fusion — first list gets 2x weight (assume caller ordered by importance)
-  const weights = rankedLists.map((_, i) => i === 0 ? 2.0 : 1.0);
-  const fused = reciprocalRankFusion(rankedLists, weights);
+  let weights = rankedLists.map((_, i) => i === 0 ? 2.0 : 1.0);
+  let fused = reciprocalRankFusion(rankedLists, weights);
+
+  // LLC-402: same graph-walk channel as hybridQuery (Step 3.5).
+  const graphWalkHops = options?.graphWalkHops ?? 1;
+  const primaryQueryForGraph = searches[0]?.query ?? "";
+  if (graphWalkHops > 0 && fused.length > 0) {
+    const seedLimit = options?.graphWalkSeed ?? 20;
+    const seeds = fused.slice(0, seedLimit);
+    const graphResults = expandViaGraphWalk(
+      store.db,
+      seeds,
+      options?.graphWalkEdges ?? DEFAULT_GRAPH_WALK_EDGES,
+      graphWalkHops as 1 | 2,
+      options?.graphWalkLimitPerSeed ?? 5,
+      // structuredSearch supports collections[] — use the first one if any.
+      (options?.collections && options.collections.length === 1)
+        ? options.collections[0]
+        : undefined,
+    );
+    if (graphResults.length > 0) {
+      rankedLists.push(graphResults);
+      rankedListMeta.push({
+        source: "graph-walk",
+        queryType: "graph-walk",
+        query: primaryQueryForGraph,
+      });
+      weights = rankedLists.map((_, i) => i === 0 ? 2.0 : 1.0);
+      fused = reciprocalRankFusion(rankedLists, weights);
+    }
+  }
+
   const rrfTraceByFile = explain ? buildRrfTrace(rankedLists, weights, rankedListMeta) : null;
   const candidates = fused.slice(0, candidateLimit);
 
